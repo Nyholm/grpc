@@ -141,6 +141,23 @@ class ChannelTest extends \PHPUnit\Framework\TestCase
         unset($deadline);
     }
 
+    public function testWatchConnectivityStateClosedByErrorHandler()
+    {
+        if (PHP_VERSION_ID < 80100) {
+            $this->markTestSkipped('Float to int conversion is not deprecated');
+        }
+        $this->channel = new Grpc\Channel('localhost:50006', []);
+        set_error_handler(function () {
+            $this->channel->close();
+        });
+        try {
+            $this->expectException(\RuntimeException::class);
+            $this->channel->watchConnectivityState(1.5, Grpc\Timeval::now());
+        } finally {
+            restore_error_handler();
+        }
+    }
+
     public function testClose()
     {
         $this->channel = new Grpc\Channel('localhost:50007',

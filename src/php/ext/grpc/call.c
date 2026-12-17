@@ -232,13 +232,12 @@ PHP_METHOD(Call, __construct) {
   }
   gpr_mu_lock(&channel->wrapper->mu);
   if (channel->wrapper == NULL || channel->wrapper->wrapped == NULL) {
+    gpr_mu_unlock(&channel->wrapper->mu);
     zend_throw_exception(spl_ce_InvalidArgumentException,
                          "Call cannot be constructed from a closed Channel",
                          1 TSRMLS_CC);
-    gpr_mu_unlock(&channel->wrapper->mu);
     return;
   }
-  add_property_zval(getThis(), "channel", channel_obj);
   wrapped_grpc_timeval *deadline =
     PHP_GRPC_GET_WRAPPED_OBJECT(wrapped_grpc_timeval, deadline_obj);
   grpc_slice method_slice = grpc_slice_from_copied_string(method);
@@ -255,6 +254,7 @@ PHP_METHOD(Call, __construct) {
   call->owned = true;
   call->channel = channel;
   gpr_mu_unlock(&channel->wrapper->mu);
+  add_property_zval(getThis(), "channel", channel_obj);
 }
 
 /**
