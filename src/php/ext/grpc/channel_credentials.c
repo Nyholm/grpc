@@ -108,7 +108,8 @@ PHP_METHOD(ChannelCredentials, setDefaultRootsPem) {
     return;
   }
   gpr_mu_lock(&default_pem_root_certs_mu);
-  default_pem_root_certs = gpr_realloc(default_pem_root_certs, (pem_roots_length + 1) * sizeof(char));
+  default_pem_root_certs =
+      gpr_realloc(default_pem_root_certs, (pem_roots_length + 1) * sizeof(char));
   memcpy(default_pem_root_certs, pem_roots, pem_roots_length + 1);
   gpr_mu_unlock(&default_pem_root_certs_mu);
 }
@@ -360,8 +361,10 @@ void grpc_init_channel_credentials(TSRMLS_D) {
 }
 
 void grpc_shutdown_channel_credentials(TSRMLS_D) {
+  gpr_mu_lock(&default_pem_root_certs_mu);
   if (default_pem_root_certs) {
     gpr_free(default_pem_root_certs);
     default_pem_root_certs = NULL;
   }
+  gpr_mu_unlock(&default_pem_root_certs_mu);
 }
