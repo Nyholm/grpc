@@ -58,9 +58,9 @@ static gpr_mu plugin_mu;
 static plugin_request *plugin_queue;
 static plugin_owner *plugin_owners;
 static _Atomic uint64_t plugin_generation;
-static _Atomic unsigned int plugin_count;
 static bool plugin_stopped;
 static ZEND_EXT_TLS uint64_t owner_generation;
+static ZEND_EXT_TLS unsigned int plugin_count;
 static ZEND_EXT_TLS bool pending_bailout;
 static ZEND_EXT_TLS zend_object *pending_exception;
 static ZEND_EXT_TLS unsigned int plugin_wait_depth;
@@ -92,6 +92,7 @@ static bool plugin_generation_open(uint64_t generation) {
 static void plugin_free_state(plugin_state *state, bool release_callable) {
   zval callable;
   zend_object *object = NULL;
+  if (owner_generation && state->generation == owner_generation) --plugin_count;
   if (release_callable) {
     callable = state->fci->function_name;
     object = state->fci_cache->object;
@@ -99,7 +100,6 @@ static void plugin_free_state(plugin_state *state, bool release_callable) {
   free(state->fci);
   free(state->fci_cache);
   free(state);
-  atomic_fetch_sub(&plugin_count, 1);
   if (release_callable) {
     if (object) OBJ_RELEASE(object);
     zval_ptr_dtor(&callable);
@@ -122,12 +122,14 @@ static void plugin_finish_requests(plugin_request *request) {
   }
 }
 
-static plugin_request *plugin_detach(uint64_t generation, bool all) {
+static plugin_request *plugin_detach(uint64_t generation, bool all,
+                                     bool releases_only) {
   plugin_request *detached = NULL;
   plugin_request **cursor = &plugin_queue;
   while (*cursor) {
     plugin_request *item = *cursor;
-    if (all || item->state->generation == generation) {
+    if ((all || item->state->generation == generation) &&
+        (!releases_only || !item->cb)) {
       *cursor = item->next;
       item->next = detached;
       detached = item;
@@ -144,7 +146,7 @@ void grpc_php_plugin_init(void) {
 }
 
 bool grpc_php_plugin_active(void) {
-  return owner_generation && (pending_bailout || atomic_load(&plugin_count) != 0);
+  return owner_generation && (pending_bailout || plugin_count != 0);
 }
 
 void grpc_php_plugin_wait_begin(void) { ++plugin_wait_depth; }
@@ -174,15 +176,20 @@ void grpc_php_plugin_request_shutdown(void) {
     *cursor = owner->next;
     free(owner);
   }
-  plugin_request *requests = plugin_detach(generation, false);
+  plugin_request *requests = plugin_detach(generation, false, false);
   gpr_mu_unlock(&plugin_mu);
   plugin_finish_requests(requests);
+  plugin_count = 0;
+  pending_bailout = false;
+  pending_exception = NULL;
+  plugin_wait_depth = 0;
+  plugin_service_depth = 0;
 }
 
 void grpc_php_plugin_shutdown(void) {
   gpr_mu_lock(&plugin_mu);
   plugin_stopped = true;
-  plugin_request *requests = plugin_detach(0, true);
+  plugin_request *requests = plugin_detach(0, true, false);
   while (plugin_owners) {
     plugin_owner *owner = plugin_owners;
     plugin_owners = owner->next;
@@ -193,12 +200,12 @@ void grpc_php_plugin_shutdown(void) {
   plugin_finish_requests(requests);
 }
 
-void grpc_php_plugin_service(void) {
+static void plugin_service(bool releases_only) {
   if (!owner_generation) return;
   ++plugin_service_depth;
   for (;;) {
     gpr_mu_lock(&plugin_mu);
-    plugin_request *requests = plugin_detach(owner_generation, false);
+    plugin_request *requests = plugin_detach(owner_generation, false, releases_only);
     gpr_mu_unlock(&plugin_mu);
     if (!requests) break;
     plugin_request *releases = NULL;
@@ -257,12 +264,14 @@ void grpc_php_plugin_service(void) {
         } zend_catch {
           pending_bailout = true;
         } zend_end_try();
-        plugin_capture_exception();
+        if (!releases_only) plugin_capture_exception();
       }
     }
   }
   --plugin_service_depth;
 }
+
+void grpc_php_plugin_service(void) { plugin_service(false); }
 #endif
 
 zend_class_entry *grpc_ce_call_credentials;
@@ -274,7 +283,7 @@ PHP_GRPC_FREE_WRAPPED_FUNC_START(wrapped_grpc_call_credentials)
     grpc_call_credentials_release(p->wrapped);
 #ifdef PHP_GRPC_ZTS_PLUGIN
     if (!plugin_service_depth) {
-      grpc_php_plugin_service();
+      plugin_service(true);
       if (!plugin_wait_depth && (pending_bailout || pending_exception)) {
         grpc_php_plugin_wait_begin();
         grpc_php_plugin_wait_end();
@@ -381,7 +390,7 @@ PHP_METHOD(CallCredentials, createFromPlugin) {
     plugin_owners = owner;
   }
   state->generation = owner_generation;
-  atomic_fetch_add(&plugin_count, 1);
+  ++plugin_count;
   gpr_mu_unlock(&plugin_mu);
 #endif
 
