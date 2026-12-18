@@ -132,6 +132,45 @@ class CallCredentials2Test extends \PHPUnit\Framework\TestCase
         return ['K1' => ['v1']];
     }
 
+    public function testCompositePluginCallbacks()
+    {
+        $called = [];
+        $first = Grpc\CallCredentials::createFromPlugin(function ($context) use (&$called) {
+            $called[] = 'first';
+            return ['first' => ['one']];
+        });
+        $second = Grpc\CallCredentials::createFromPlugin(function ($context) use (&$called) {
+            $called[] = 'second';
+            return ['second' => ['two']];
+        });
+        $call = new Grpc\Call($this->channel, '/abc/phony_method',
+                              Grpc\Timeval::infFuture(), $this->host_override);
+        $call->setCredentials(Grpc\CallCredentials::createComposite($first, $second));
+        $call->startBatch([Grpc\OP_SEND_INITIAL_METADATA => [],
+                           Grpc\OP_SEND_CLOSE_FROM_CLIENT => true]);
+        $event = $this->server->requestCall();
+        $this->assertSame(['first', 'second'], $called);
+        $this->assertSame(['one'], $event->metadata['first']);
+        $this->assertSame(['two'], $event->metadata['second']);
+    }
+
+    public function testPluginRetainsClosureCapture()
+    {
+        $capture = (object) ['value' => 'retained'];
+        $credentials = Grpc\CallCredentials::createFromPlugin(function ($context) use ($capture) {
+            return ['capture' => [$capture->value]];
+        });
+        unset($capture);
+        gc_collect_cycles();
+        $call = new Grpc\Call($this->channel, '/abc/phony_method',
+                              Grpc\Timeval::infFuture(), $this->host_override);
+        $call->setCredentials($credentials);
+        $call->startBatch([Grpc\OP_SEND_INITIAL_METADATA => [],
+                           Grpc\OP_SEND_CLOSE_FROM_CLIENT => true]);
+        $event = $this->server->requestCall();
+        $this->assertSame(['retained'], $event->metadata['capture']);
+    }
+
     public function testCallbackWithInvalidKey()
     {
         $deadline = Grpc\Timeval::infFuture();

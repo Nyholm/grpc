@@ -17,6 +17,7 @@
  */
 
 #include "completion_queue.h"
+#include "call_credentials.h"
 
 ZEND_EXT_TLS grpc_completion_queue *completion_queue;
 
@@ -27,4 +28,19 @@ void grpc_php_init_completion_queue(TSRMLS_D) {
 void grpc_php_shutdown_completion_queue(TSRMLS_D) {
   grpc_completion_queue_shutdown(completion_queue);
   grpc_completion_queue_destroy(completion_queue);
+}
+
+grpc_event grpc_php_completion_queue_pluck(void *tag) {
+#ifdef PHP_GRPC_ZTS_PLUGIN
+  while (grpc_php_plugin_active()) {
+    grpc_php_plugin_service();
+    grpc_event event = grpc_completion_queue_pluck(
+        completion_queue, tag,
+        gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC),
+                     gpr_time_from_millis(1, GPR_TIMESPAN)), NULL);
+    if (event.type != GRPC_QUEUE_TIMEOUT) return event;
+  }
+#endif
+  return grpc_completion_queue_pluck(completion_queue, tag,
+                                     gpr_inf_future(GPR_CLOCK_REALTIME), NULL);
 }
