@@ -32,13 +32,17 @@ void grpc_php_shutdown_completion_queue(TSRMLS_D) {
 
 grpc_event grpc_php_completion_queue_pluck(void *tag) {
 #ifdef PHP_GRPC_ZTS_PLUGIN
+  gpr_timespec backoff = gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC),
+                                     gpr_time_from_millis(50, GPR_TIMESPAN));
   grpc_php_plugin_wait_begin();
   while (grpc_php_plugin_active()) {
     grpc_php_plugin_service();
+    gpr_timespec now = gpr_now(GPR_CLOCK_MONOTONIC);
     grpc_event event = grpc_completion_queue_pluck(
         completion_queue, tag,
-        gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC),
-                     gpr_time_from_millis(1, GPR_TIMESPAN)), NULL);
+        gpr_time_add(now, gpr_time_from_millis(
+                              gpr_time_cmp(now, backoff) < 0 ? 1 : 10,
+                              GPR_TIMESPAN)), NULL);
     if (event.type != GRPC_QUEUE_TIMEOUT) {
       grpc_php_plugin_wait_end();
       return event;

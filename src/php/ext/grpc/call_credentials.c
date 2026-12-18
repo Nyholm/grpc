@@ -422,8 +422,8 @@ int plugin_get_metadata(
       request->state = state;
       request->cb = cb;
       request->user_data = user_data;
-      request->service_url = strdup(context.service_url);
-      request->method_name = strdup(context.method_name);
+      request->service_url = strdup(context.service_url ? context.service_url : "");
+      request->method_name = strdup(context.method_name ? context.method_name : "");
       if (!request->service_url || !request->method_name) {
         free(request->service_url);
         free(request->method_name);
@@ -556,7 +556,8 @@ void plugin_destroy_state(void *ptr) {
   gpr_mu_lock(&plugin_mu);
   bool open = !plugin_stopped && plugin_generation_open(state->generation);
   if (open) {
-    plugin_request *request = gpr_malloc(sizeof(*request));
+    plugin_request *request = malloc(sizeof(*request));
+    if (!request) abort();
     memset(request, 0, sizeof(*request));
     request->state = state;
     request->next = plugin_queue;
