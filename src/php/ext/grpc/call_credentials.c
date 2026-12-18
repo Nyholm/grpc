@@ -32,6 +32,10 @@
 
 #include "call.h"
 
+static int plugin_run_metadata(void *ptr, grpc_auth_metadata_context context,
+                               grpc_metadata *creds_md, size_t *num_creds_md,
+                               grpc_status_code *status, const char **error_details);
+
 #ifdef PHP_GRPC_ZTS_PLUGIN
 #include <stdatomic.h>
 #include <grpc/support/sync.h>
@@ -57,6 +61,26 @@ static _Atomic uint64_t plugin_generation;
 static _Atomic unsigned int plugin_count;
 static bool plugin_stopped;
 static ZEND_EXT_TLS uint64_t owner_generation;
+static ZEND_EXT_TLS bool pending_bailout;
+static ZEND_EXT_TLS zend_object *pending_exception;
+static ZEND_EXT_TLS unsigned int plugin_wait_depth;
+static ZEND_EXT_TLS unsigned int plugin_service_depth;
+
+static void plugin_capture_exception(void) {
+  while (EG(exception)) {
+    zend_object *exception = EG(exception);
+    EG(exception) = NULL;
+    if (!pending_exception) {
+      pending_exception = exception;
+    } else if (!pending_bailout) {
+      zend_try {
+        OBJ_RELEASE(exception);
+      } zend_catch {
+        pending_bailout = true;
+      } zend_end_try();
+    }
+  }
+}
 
 static bool plugin_generation_open(uint64_t generation) {
   for (plugin_owner *owner = plugin_owners; owner; owner = owner->next) {
@@ -66,8 +90,12 @@ static bool plugin_generation_open(uint64_t generation) {
 }
 
 static void plugin_free_state(plugin_state *state, bool release_callable) {
-  zval callable = state->fci->function_name;
-  zend_object *object = state->fci_cache->object;
+  zval callable;
+  zend_object *object = NULL;
+  if (release_callable) {
+    callable = state->fci->function_name;
+    object = state->fci_cache->object;
+  }
   free(state->fci);
   free(state->fci_cache);
   free(state);
@@ -112,10 +140,27 @@ static plugin_request *plugin_detach(uint64_t generation, bool all) {
 
 void grpc_php_plugin_init(void) {
   gpr_mu_init(&plugin_mu);
+  plugin_stopped = false;
 }
 
 bool grpc_php_plugin_active(void) {
-  return atomic_load(&plugin_count) != 0;
+  return owner_generation && (pending_bailout || atomic_load(&plugin_count) != 0);
+}
+
+void grpc_php_plugin_wait_begin(void) { ++plugin_wait_depth; }
+
+void grpc_php_plugin_wait_end(void) {
+  --plugin_wait_depth;
+  if (pending_bailout) {
+    pending_bailout = false;
+    pending_exception = NULL;
+    zend_bailout();
+  }
+  if (pending_exception) {
+    zend_object *exception = pending_exception;
+    pending_exception = NULL;
+    zend_throw_exception_internal(exception);
+  }
 }
 
 void grpc_php_plugin_request_shutdown(void) {
@@ -150,55 +195,73 @@ void grpc_php_plugin_shutdown(void) {
 
 void grpc_php_plugin_service(void) {
   if (!owner_generation) return;
-  gpr_mu_lock(&plugin_mu);
-  plugin_request *requests = plugin_detach(owner_generation, false);
-  gpr_mu_unlock(&plugin_mu);
-  while (requests) {
-    plugin_request *request = requests;
-    requests = request->next;
-    if (!request->cb) {
+  ++plugin_service_depth;
+  for (;;) {
+    gpr_mu_lock(&plugin_mu);
+    plugin_request *requests = plugin_detach(owner_generation, false);
+    gpr_mu_unlock(&plugin_mu);
+    if (!requests) break;
+    plugin_request *releases = NULL;
+    while (requests) {
+      plugin_request *request = requests;
+      requests = request->next;
+      if (!request->cb) {
+        request->next = releases;
+        releases = request;
+        continue;
+      }
+      grpc_auth_metadata_context context = {0};
+      context.service_url = request->service_url;
+      context.method_name = request->method_name;
+      grpc_metadata metadata[GRPC_METADATA_CREDENTIALS_PLUGIN_SYNC_MAX];
+      size_t count = 0;
+      grpc_status_code status = GRPC_STATUS_UNAVAILABLE;
+      const char *details = NULL;
+      if (!pending_bailout) {
+        zend_try {
+          plugin_run_metadata(request->state, context, metadata,
+                              &count, &status, &details);
+        } zend_catch {
+          pending_bailout = true;
+          count = 0;
+          status = GRPC_STATUS_UNAVAILABLE;
+          details = NULL;
+        } zend_end_try();
+        if (EG(exception)) {
+          plugin_capture_exception();
+          status = GRPC_STATUS_UNAVAILABLE;
+        }
+      }
+      /* Same-thread completion must follow the return from get_metadata. */
+      request->cb(request->user_data, metadata, count, status,
+                  details ? details : "PHP plugin callback failed");
+      for (size_t i = 0; i < count; ++i) {
+        grpc_slice_unref(metadata[i].key);
+        grpc_slice_unref(metadata[i].value);
+      }
+      gpr_free((void *)details);
+      free(request->service_url);
+      free(request->method_name);
+      free(request);
+    }
+    while (releases) {
+      plugin_request *request = releases;
+      releases = request->next;
       plugin_state *state = request->state;
       free(request);
-      zend_try {
-        plugin_free_state(state, true);
-      } zend_catch {
-        plugin_finish_requests(requests);
-        zend_bailout();
-      } zend_end_try();
-      continue;
-    }
-    grpc_auth_metadata_context context = {0};
-    context.service_url = request->service_url;
-    context.method_name = request->method_name;
-    grpc_metadata metadata[GRPC_METADATA_CREDENTIALS_PLUGIN_SYNC_MAX];
-    size_t count = 0;
-    grpc_status_code status = GRPC_STATUS_UNAVAILABLE;
-    const char *details = NULL;
-    volatile bool bailed = false;
-    zend_try {
-      plugin_get_metadata(request->state, context, NULL, NULL, metadata,
-                          &count, &status, &details);
-    } zend_catch {
-      bailed = true;
-      count = 0;
-      status = GRPC_STATUS_UNAVAILABLE;
-      details = NULL;
-    } zend_end_try();
-    request->cb(request->user_data, metadata, count, status,
-                details ? details : "PHP plugin callback failed");
-    for (size_t i = 0; i < count; ++i) {
-      grpc_slice_unref(metadata[i].key);
-      grpc_slice_unref(metadata[i].value);
-    }
-    gpr_free((void *)details);
-    free(request->service_url);
-    free(request->method_name);
-    free(request);
-    if (bailed) {
-      plugin_finish_requests(requests);
-      zend_bailout();
+      if (pending_bailout) {
+        plugin_free_state(state, false);
+      } else {
+        zend_try {
+          plugin_free_state(state, true);
+        } zend_catch {
+          pending_bailout = true;
+        } zend_end_try();
+        plugin_capture_exception();
+      }
     }
   }
+  --plugin_service_depth;
 }
 #endif
 
@@ -209,6 +272,15 @@ PHP_GRPC_DECLARE_OBJECT_HANDLER(call_credentials_ce_handlers)
 PHP_GRPC_FREE_WRAPPED_FUNC_START(wrapped_grpc_call_credentials)
   if (p->wrapped != NULL) {
     grpc_call_credentials_release(p->wrapped);
+#ifdef PHP_GRPC_ZTS_PLUGIN
+    if (!plugin_service_depth) {
+      grpc_php_plugin_service();
+      if (!plugin_wait_depth && (pending_bailout || pending_exception)) {
+        grpc_php_plugin_wait_begin();
+        grpc_php_plugin_wait_end();
+      }
+    }
+#endif
   }
 PHP_GRPC_FREE_WRAPPED_FUNC_END()
 
@@ -333,9 +405,9 @@ int plugin_get_metadata(
     grpc_metadata creds_md[GRPC_METADATA_CREDENTIALS_PLUGIN_SYNC_MAX],
     size_t *num_creds_md, grpc_status_code *status,
     const char **error_details) {
-  plugin_state *state = (plugin_state *)ptr;
 #ifdef PHP_GRPC_ZTS_PLUGIN
-  if (state->generation != owner_generation || !owner_generation) {
+  plugin_state *state = (plugin_state *)ptr;
+  {
     plugin_request *request = malloc(sizeof(*request));
     if (request) {
       request->state = state;
@@ -369,6 +441,14 @@ int plugin_get_metadata(
     return 1;
   }
 #endif
+  return plugin_run_metadata(ptr, context, creds_md, num_creds_md, status,
+                             error_details);
+}
+
+static int plugin_run_metadata(void *ptr, grpc_auth_metadata_context context,
+                               grpc_metadata *creds_md, size_t *num_creds_md,
+                               grpc_status_code *status, const char **error_details) {
+  plugin_state *state = (plugin_state *)ptr;
   TSRMLS_FETCH();
 
   /* prepare to call the user callback function with info from the
@@ -405,6 +485,17 @@ int plugin_get_metadata(
   *num_creds_md = 0;
   *status = GRPC_STATUS_OK;
   *error_details = NULL;
+
+#ifdef PHP_GRPC_ZTS_PLUGIN
+  if (EG(exception)) {
+    *status = GRPC_STATUS_UNAVAILABLE;
+    zval_ptr_dtor(arg);
+    zval_ptr_dtor(retval);
+    PHP_GRPC_FREE_STD_ZVAL(arg);
+    PHP_GRPC_FREE_STD_ZVAL(retval);
+    return true;
+  }
+#endif
 
   bool should_return = false;
   grpc_metadata_array metadata;
@@ -455,8 +546,7 @@ void plugin_destroy_state(void *ptr) {
 #ifdef PHP_GRPC_ZTS_PLUGIN
   gpr_mu_lock(&plugin_mu);
   bool open = !plugin_stopped && plugin_generation_open(state->generation);
-  bool owner = open && state->generation == owner_generation;
-  if (open && !owner) {
+  if (open) {
     plugin_request *request = gpr_malloc(sizeof(*request));
     memset(request, 0, sizeof(*request));
     request->state = state;
@@ -464,7 +554,7 @@ void plugin_destroy_state(void *ptr) {
     plugin_queue = request;
   }
   gpr_mu_unlock(&plugin_mu);
-  if (!open || owner) plugin_free_state(state, owner);
+  if (!open) plugin_free_state(state, false);
 #else
   free(state->fci);
   free(state->fci_cache);

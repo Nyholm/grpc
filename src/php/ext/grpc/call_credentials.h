@@ -59,6 +59,8 @@ void grpc_php_plugin_shutdown(void);
 void grpc_php_plugin_request_shutdown(void);
 void grpc_php_plugin_service(void);
 bool grpc_php_plugin_active(void);
+void grpc_php_plugin_wait_begin(void);
+void grpc_php_plugin_wait_end(void);
 #endif
 
 /* Callback function for plugin creds API */

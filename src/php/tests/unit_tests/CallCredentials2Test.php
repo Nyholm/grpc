@@ -171,6 +171,37 @@ class CallCredentials2Test extends \PHPUnit\Framework\TestCase
         $this->assertSame(['retained'], $event->metadata['capture']);
     }
 
+    public function testPluginOutlivesPhpCredentialsDuringCall()
+    {
+        $credentials = Grpc\CallCredentials::createFromPlugin(function ($context) use (&$credentials) {
+            $credentials = null;
+            return ['released' => ['ok']];
+        });
+        $call = new Grpc\Call($this->channel, '/abc/phony_method',
+                              Grpc\Timeval::infFuture(), $this->host_override);
+        $call->setCredentials($credentials);
+        $call->startBatch([Grpc\OP_SEND_INITIAL_METADATA => [],
+                           Grpc\OP_SEND_CLOSE_FROM_CLIENT => true]);
+        $event = $this->server->requestCall();
+        $this->assertSame(['ok'], $event->metadata['released']);
+        unset($call, $event);
+    }
+
+    public function testThrowingPluginExceptionReachesCaller()
+    {
+        $credentials = Grpc\CallCredentials::createFromPlugin(function ($context) {
+            throw new RuntimeException('plugin exception');
+        });
+        $call = new Grpc\Call($this->channel, '/abc/phony_method',
+                              Grpc\Timeval::infFuture(), $this->host_override);
+        $call->setCredentials($credentials);
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('plugin exception');
+        $call->startBatch([Grpc\OP_SEND_INITIAL_METADATA => [],
+                           Grpc\OP_SEND_CLOSE_FROM_CLIENT => true,
+                           Grpc\OP_RECV_STATUS_ON_CLIENT => true]);
+    }
+
     public function testCallbackWithInvalidKey()
     {
         $deadline = Grpc\Timeval::infFuture();
